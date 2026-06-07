@@ -38,3 +38,4 @@ ir_datasets
 h5py
 huggingface_hub
 databend-driver>=0.34.3
+requests

@@ -351,6 +351,7 @@ class TaskConfig(BaseModel):
     stages: list[TaskStage] = ALL_TASK_STAGES
     load_concurrency: int = config.LOAD_CONCURRENCY
     insert_batch_size: PositiveInt = config.DEFAULT_INSERT_BATCH_SIZE
+    deep1b_dataset_percentage: float | None = None
 
     @model_validator(mode="after")
     def validate_supported_workload(self) -> Self:

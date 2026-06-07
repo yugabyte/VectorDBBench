@@ -299,6 +299,8 @@ class CaseRunner(BaseModel):
                 with_train_files=drop_old and TaskStage.LOAD in self.config.stages,
                 with_scalar_labels=self.ca.with_scalar_labels,
                 k=ground_truth_k,
+                deep1b_dataset_percentage=self.config.deep1b_dataset_percentage,
+                skip_load=TaskStage.LOAD not in self.config.stages,
             )
         except ModuleNotFoundError as e:
             log.warning(f"pre run case error: please install client for db: {self.config.db}, error={e}")
@@ -408,10 +410,11 @@ class CaseRunner(BaseModel):
                             "load_concurrency": self.config.load_concurrency,
                         }
                     )
+                    m.max_load_count = count
                     log.info(
                         f"Finish loading the entire dataset into VectorDB,"
                         f" insert_duration={load_dur}, optimize_duration={build_dur}"
-                        f" load_duration(insert + optimize) = {m.load_duration}"
+                        f" load_duration(insert + optimize) = {m.load_duration}, max_load_count={count}"
                     )
                 else:
                     log.info("Data loading skipped")

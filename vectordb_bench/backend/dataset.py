@@ -79,14 +79,17 @@ class BaseDataset(BaseModel):
     @field_validator("size")
     @classmethod
     def verify_size(cls, v: int):
-        if v not in cls._size_label:
-            msg = f"Size {v} not supported for the dataset, expected: {cls._size_label.keys()}"
+        if not hasattr(cls, '_size_label') or v not in cls._size_label:
+            msg = f"Size {v} not supported for the dataset, expected: {getattr(cls, '_size_label', {}).keys()}"
             raise ValueError(msg)
         return v
 
     @property
     def label(self) -> str:
-        return self._size_label.get(self.size).label
+        if not hasattr(type(self), '_size_label'):
+            return ""
+        size_label = type(self)._size_label.get(self.size)
+        return size_label.label if size_label else ""
 
     @property
     def full_name(self) -> str:
@@ -98,7 +101,10 @@ class BaseDataset(BaseModel):
 
     @property
     def file_count(self) -> int:
-        return self._size_label.get(self.size).file_count
+        if not hasattr(type(self), '_size_label'):
+            return 0
+        size_label = type(self)._size_label.get(self.size)
+        return size_label.file_count if size_label else 0
 
     @property
     def train_files(self) -> list[str]:
@@ -475,6 +481,19 @@ class OpenAI(BaseDataset):
     ]
 
 
+class Deep1B(BaseDataset):
+    name: str = "Deep1B"
+    dim: int = 96
+    metric_type: MetricType = MetricType.L2
+    use_shuffled: bool = False
+    with_gt: bool = True  # S3 version has ground truth (neighbors.parquet)
+    # Deep1B has its own dedicated readers (S3 / local), not the standard S3 layout.
+    with_remote_resource: bool = False
+    _size_label: ClassVar[dict] = {
+        1_000_000_000: SizeLabel(1_000_000_000, "LARGE", 100),
+    }
+
+
 class DatasetManager(BaseModel, ABC):
     """Common in-memory contract consumed by vector benchmark runners."""
 
@@ -490,7 +509,7 @@ class DatasetManager(BaseModel, ABC):
     resolved_files: dict[str, pathlib.Path] = {}
     result_metadata: dict[str, Any] | None = None
 
-    def __eq__(self, obj: any):
+    def __eq__(self, obj: object) -> bool:
         if isinstance(obj, DatasetManager):
             return self.data.name == obj.data.name and self.data.label == obj.data.label
         return False
@@ -535,8 +554,13 @@ class DatasetManager(BaseModel, ABC):
         with_train_files: bool = True,
         with_scalar_labels: bool = False,
         k: int | None = None,
+        deep1b_dataset_percentage: float | None = None,
+        skip_load: bool = False,
     ) -> bool:
-        """Resolve the source and load query and ground-truth data."""
+        """Resolve the source and load query and ground-truth data.
+
+        deep1b_dataset_percentage and skip_load are only used by the Deep1B dataset.
+        """
 
     def max_search_k(self, filters: Filter = non_filter) -> int | None:
         return None
@@ -563,6 +587,8 @@ class ParquetDatasetManager(DatasetManager):
         with_train_files: bool = False,
         with_scalar_labels: bool = False,
         k: int | None = None,
+        deep1b_dataset_percentage: float | None = None,
+        skip_load: bool = False,
     ) -> bool:
         """Download the dataset from DatasetSource
          url = f"{source}/{self.data.dir_name}"
@@ -572,12 +598,23 @@ class ParquetDatasetManager(DatasetManager):
             filters(Filter): combined with dataset's with_gt to
               compose the correct ground_truth file
             k(int | None): requested search depth used to select and validate ground truth
+            skip_load(bool): whether load phase is skipped - for optimization
 
         Returns:
             bool: whether the dataset is successfully prepared
 
         """
         requested_k = config.K_DEFAULT if k is None else k
+        if self.data.name == "Deep1B":
+            return self._prepare_deep1b(
+                source=source,
+                filters=filters,
+                with_train_files=with_train_files,
+                k=requested_k,
+                deep1b_dataset_percentage=deep1b_dataset_percentage,
+                skip_load=skip_load,
+            )
+
         train_selectors = self.data.train_files if with_train_files else []
         gt_file = None
         test_selectors = ()
@@ -642,6 +679,65 @@ class ParquetDatasetManager(DatasetManager):
             )
         log.debug(f"{self.data.name}: available train files {self.train_files}")
 
+        return True
+
+    def _prepare_deep1b(
+        self,
+        *,
+        source: DatasetSource,
+        filters: Filter,
+        with_train_files: bool,
+        k: int,
+        deep1b_dataset_percentage: float | None,
+        skip_load: bool,
+    ) -> bool:
+        """Deep1B uses dedicated readers (S3 by default, local fallback) and supports
+        percentage-based / skip-load downloads, so it bypasses the selector-based flow."""
+        gt_file, test_file = None, None
+        if self.data.with_gt:
+            self.search_files = self.resolve_search_files(k=k, filters=filters)
+            gt_file, test_file = self.search_files.gt_file, self.data.test_file
+
+        deep1b_reader_source = (
+            DatasetSource.Deep1BLocal if source == DatasetSource.Deep1BLocal else DatasetSource.Deep1BS3
+        )
+        if deep1b_reader_source == DatasetSource.Deep1BS3:
+            log.info("Using Deep1B S3 dataset - optimized for pgvector databases")
+
+        train_selectors = self.data.train_files if with_train_files else []
+        download_files = [file for file in [*train_selectors, gt_file, test_file] if file is not None]
+        deep1b_reader_source.reader().read(
+            dataset=self.data.dir_name.lower(),
+            files=download_files,
+            local_ds_root=self.data_dir,
+            deep1b_dataset_percentage=deep1b_dataset_percentage,
+            skip_load=skip_load,
+        )
+
+        self.train_files = []
+        # Deep1B stores test/ground-truth differently depending on the reader used.
+        if deep1b_reader_source == DatasetSource.Deep1BS3:
+            # S3 version: multiple train_<number>.parquet files plus test/neighbors.
+            if with_train_files:
+                self.train_files = sorted([f.name for f in self.data_dir.glob("train_*.parquet")])
+            test_filename, gt_filename = "test.parquet", "neighbors.parquet"
+        else:
+            # Local version: percentage-specific filenames, no ground truth.
+            percentage = (
+                deep1b_dataset_percentage if deep1b_dataset_percentage is not None else config.DEEP1B_DATASET_PERCENTAGE
+            )
+            train_filename = f"train_{int(percentage * 100)}p.parquet"
+            test_filename = f"test_{int(percentage * 100)}p.parquet"
+            gt_filename = None
+            if with_train_files:
+                self.train_files = [train_filename] if self.data_dir.joinpath(train_filename).exists() else []
+
+        if self.data_dir.joinpath(test_filename).exists():
+            self.test_data = self._read_file(test_filename)[self.data.test_vector_field].to_list()
+        if gt_filename and self.data_dir.joinpath(gt_filename).exists():
+            self.gt_data = self._read_file(gt_filename)[self.data.gt_neighbors_field].to_list()
+
+        log.debug(f"{self.data.name}: available train files {self.train_files}")
         return True
 
     def max_search_k(self, filters: Filter = non_filter) -> int | None:
@@ -796,6 +892,13 @@ class ParquetDatasetIterator:
     def __iter__(self):
         return self
 
+    def _get_batch_size(self) -> int:
+        """Get batch size for the current dataset"""
+        # Deep1B dataset uses larger batch size for better performance
+        if self._ds.data.name == "Deep1B":
+            return 1_000_000
+        return self._batch_size
+
     def _get_iter(self, file_name: str):
         p = self._ds._local_path(file_name)
         log.info(f"Get iterator for {p.name}")
@@ -803,7 +906,9 @@ class ParquetDatasetIterator:
             msg = f"No such file: {p}"
             log.warning(msg)
             raise IndexError(msg)
-        return ParquetFile(p, memory_map=True, pre_buffer=True).iter_batches(self._batch_size)
+        batch_size = self._get_batch_size()
+        log.info(f"Using batch size {batch_size} for dataset {self._ds.data.name}")
+        return ParquetFile(p, memory_map=True, pre_buffer=True).iter_batches(batch_size)
 
     def __next__(self) -> pd.DataFrame:
         """return the data in the next file of the training list"""
@@ -951,6 +1056,8 @@ class Hdf5DatasetManager(DatasetManager):
         with_train_files: bool = True,
         with_scalar_labels: bool = False,
         k: int | None = None,
+        deep1b_dataset_percentage: float | None = None,  # Deep1B only; unused here
+        skip_load: bool = False,  # Deep1B only; unused here
     ) -> bool:
         if with_scalar_labels:
             msg = f"{self.data.name} does not provide scalar labels"
@@ -1073,6 +1180,7 @@ class Dataset(Enum):
     GLOVE = Glove
     SIFT = SIFT
     OPENAI = OpenAI
+    DEEP1B = Deep1B
 
     def get(self, size: int) -> BaseDataset:
         return self.value(size=size)

@@ -46,6 +46,7 @@ dependencies = [
     "ir_datasets",
     "h5py",
     "huggingface_hub",
+    "requests",
 ]
 dynamic = ["version"]
 
