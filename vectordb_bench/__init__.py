@@ -13,7 +13,9 @@ class config:
     ALIYUN_OSS_URL = "assets.zilliz.com.cn/benchmark/"
     AWS_S3_URL = "assets.zilliz.com/benchmark/"
 
-    DEFAULT_INSERT_BATCH_SIZE = 100
+    # YB fork: default load batch of 10000 rows (upstream: 100); NUM_PER_BATCH env var
+    # still overrides it, as before upstream replaced NUM_PER_BATCH with this setting.
+    DEFAULT_INSERT_BATCH_SIZE = env.int("NUM_PER_BATCH", 10000)
     DEFAULT_STREAMING_INSERT_RATE = 500
 
     LOG_LEVEL = env.str("LOG_LEVEL", "INFO")
