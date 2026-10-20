@@ -260,12 +260,26 @@ class SerialSearchRunner:
             latencies, recalls, ndcgs, mrrs = [], [], [], []
             recall_at_samples = {}
             tenant_rng = random.Random(0)
-            for emb in test_data:
-                tenant = (
-                    self.tenant_labels[tenant_rng.randrange(len(self.tenant_labels))]
-                    if self.workload_kind == WorkloadKind.VECTOR and self.tenant_labels
-                    else None
-                )
+            use_tenants = self.workload_kind == WorkloadKind.VECTOR and bool(self.tenant_labels)
+            tenants = [
+                self.tenant_labels[tenant_rng.randrange(len(self.tenant_labels))] if use_tenants else None
+                for _ in test_data
+            ]
+            measure_recall = self.measure_recall
+            # Multi-tenant cases have no per-tenant ground truth files; compute exact
+            # per-tenant ground truth when the DB supports it.
+            # Duck-typed DBs that don't subclass VectorDB may lack the hook.
+            supports_exact = getattr(self.db, "supports_exact_tenant_search", None)
+            if use_tenants and not measure_recall and supports_exact is not None and supports_exact():
+                log.info(f"{mp.current_process().name:14} computing exact per-tenant ground truth")
+                ground_truth = [
+                    self.db.exact_tenant_search(emb, self.k, tenant)
+                    for emb, tenant in zip(test_data, tenants, strict=True)
+                ]
+                ground_truth_iter = self._iter_ground_truth(ground_truth)
+                measure_recall = True
+
+            for emb, tenant in zip(test_data, tenants, strict=True):
                 s = time.perf_counter()
                 try:
                     results = self._get_db_search_res(emb, tenant=tenant)
@@ -275,7 +289,7 @@ class SerialSearchRunner:
 
                 latencies.append(time.perf_counter() - s)
 
-                if self.measure_recall and ground_truth is not None:
+                if measure_recall and ground_truth is not None:
                     gt = next(ground_truth_iter)
                     if self._use_fts_metrics:
                         recalls.append(calc_recall_fts(self.k, gt, results))
@@ -302,7 +316,7 @@ class SerialSearchRunner:
         avg_latency = round(np.mean(latencies), 4)
         avg_recall = round(np.mean(recalls), 4)
         avg_ndcg = round(np.mean(ndcgs), 4)
-        recall_stats = self._recall_stats(recalls) if self.measure_recall and ground_truth is not None else {}
+        recall_stats = self._recall_stats(recalls) if measure_recall and ground_truth is not None else {}
         cost = round(np.sum(latencies), 4)
         p99 = round(np.percentile(latencies, 99), 4)
         p95 = round(np.percentile(latencies, 95), 4)

@@ -341,6 +341,16 @@ class VectorDB(ABC):
         msg = f"{self.name or self.__class__.__name__} does not support full-text document search"
         raise NotImplementedError(msg)
 
+    def supports_exact_tenant_search(self) -> bool:
+        """Whether exact_tenant_search is implemented. Multi-tenant cases have no
+        per-tenant ground truth files, so the serial runner uses it to compute recall."""
+        return False
+
+    def exact_tenant_search(self, query: list[float], k: int, tenant: str) -> list[int]:
+        """Exact (brute-force) k nearest neighbors of query among the rows of tenant.
+        Called inside init(), after prepare_filter."""
+        raise NotImplementedError
+
     @abstractmethod
     def insert_embeddings(
         self,
