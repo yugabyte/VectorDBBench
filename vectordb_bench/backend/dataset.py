@@ -584,7 +584,7 @@ class ParquetDatasetManager(DatasetManager):
         self,
         source: DatasetSource = DatasetSource.S3,
         filters: Filter = non_filter,
-        with_train_files: bool = False,
+        with_train_files: bool = True,
         with_scalar_labels: bool = False,
         k: int | None = None,
         deep1b_dataset_percentage: float | None = None,

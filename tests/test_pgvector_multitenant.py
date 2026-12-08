@@ -312,7 +312,7 @@ def test_serial_runner_computes_tenant_ground_truth():
         tenant_labels=TENANTS,
         measure_recall=False,
     )
-    recall, _, _, _ = runner.search((test_data, None))
+    recall = runner.search((test_data, None))[0]
 
     rng = random.Random(0)
     expected = [TENANTS[rng.randrange(len(TENANTS))] for _ in test_data]
