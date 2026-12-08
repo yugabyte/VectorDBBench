@@ -38,9 +38,18 @@ def _use_partition_key(parameters: dict) -> bool:
 
 
 def _apply_milvus_case_defaults(db_case_config: BaseModel, parameters: dict) -> BaseModel:
+    use_partition_key = _use_partition_key(parameters)
+    partition_key_isolation = bool(parameters.get("partition_key_isolation", False))
+    num_partitions = parameters.get("num_partitions")
+    # Both act on the partition key field, so without one Milvus has nothing to apply them to.
+    if not use_partition_key and (partition_key_isolation or num_partitions is not None):
+        message = "--partition-key-isolation and --num-partitions need a partition key (--use-partition-key)"
+        raise click.UsageError(message)
     return db_case_config.model_copy(
         update={
-            "use_partition_key": _use_partition_key(parameters),
+            "use_partition_key": use_partition_key,
+            "partition_key_isolation": partition_key_isolation,
+            "num_partitions": num_partitions,
             "force_merge_enabled": parameters["force_merge_enabled"],
             "force_merge_target_size_mb": parameters["force_merge_target_size_mb"],
         }
@@ -50,6 +59,10 @@ def _apply_milvus_case_defaults(db_case_config: BaseModel, parameters: dict) -> 
 def _build_milvus_config(parameters: dict) -> BaseModel:
     from .config import MilvusConfig
 
+    # pymilvus ignores the certificate options on a plain channel, so a run would quietly go without TLS.
+    if not parameters.get("secure", False) and (parameters.get("server_pem_path") or parameters.get("server_name")):
+        message = "--server-pem-path and --server-name need --secure"
+        raise click.UsageError(message)
     return MilvusConfig(
         db_label=parameters["db_label"],
         uri=SecretStr(parameters["uri"]),
@@ -58,6 +71,9 @@ def _build_milvus_config(parameters: dict) -> BaseModel:
         num_shards=int(parameters["num_shards"]),
         replica_number=int(parameters["replica_number"]),
         collection_name=parameters["collection_name"],
+        secure=bool(parameters.get("secure", False)),
+        server_pem_path=parameters.get("server_pem_path"),
+        server_name=parameters.get("server_name"),
     )
 
 
@@ -116,6 +132,61 @@ class MilvusTypedDict(TypedDict):
                 "Use the Milvus partition key on the label field. "
                 "Defaults to enabled for CloudMultiTenantSearchCase and disabled otherwise."
             ),
+        ),
+    ]
+    partition_key_isolation: Annotated[
+        bool,
+        click.option(
+            "--partition-key-isolation/--no-partition-key-isolation",
+            default=False,
+            show_default=True,
+            help=(
+                "Create the collection with partitionkey.isolation=true (HNSW only), and an INVERTED index "
+                "on the multi-tenant partition key field. Needs a partition key."
+            ),
+        ),
+    ]
+    num_partitions: Annotated[
+        int | None,
+        click.option(
+            "--num-partitions",
+            type=int,
+            required=False,
+            default=None,
+            callback=_validate_positive_int_or_none,
+            help=(
+                "Number of partitions the partition key hashes into. Defaults to the Milvus server default "
+                "(16). Needs a partition key."
+            ),
+        ),
+    ]
+    secure: Annotated[
+        bool,
+        click.option(
+            "--secure/--no-secure",
+            default=False,
+            show_default=True,
+            help="Connect to the proxy over TLS (one-way: the client checks the server certificate).",
+        ),
+    ]
+    server_pem_path: Annotated[
+        str | None,
+        click.option(
+            "--server-pem-path",
+            type=str,
+            required=False,
+            default=None,
+            help="With --secure: PEM file of the server certificate or its CA, which the client trusts.",
+        ),
+    ]
+    server_name: Annotated[
+        str | None,
+        click.option(
+            "--server-name",
+            type=str,
+            required=False,
+            default=None,
+            help="With --secure: the name the server certificate must match, if not the uri's host.",
         ),
     ]
     force_merge_enabled: Annotated[

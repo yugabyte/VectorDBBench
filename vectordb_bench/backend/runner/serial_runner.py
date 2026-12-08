@@ -1,8 +1,8 @@
 import concurrent
+import itertools
 import logging
 import math
 import multiprocessing as mp
-import random
 import time
 import traceback
 from collections.abc import Iterator
@@ -12,6 +12,7 @@ import numpy as np
 from vectordb_bench.backend.dataset import DatasetManager
 from vectordb_bench.backend.filter import Filter, non_filter
 from vectordb_bench.backend.payload import PayloadProfile
+from vectordb_bench.backend.tenant_ground_truth import assign_query_tenants, compare_ground_truth
 from vectordb_bench.backend.workload import WorkloadKind
 
 from ... import config
@@ -146,7 +147,16 @@ class SerialSearchRunner:
         tenant_labels: list[str] | None = None,
         measure_recall: bool = True,
         workload_kind: WorkloadKind = WorkloadKind.VECTOR,
+        query_tenants: list[str] | None = None,
+        exact_check_queries: int = 0,
     ):
+        """
+        Args:
+            query_tenants: the tenant of each query, when the caller computed the ground truth for them
+                (dataset tenant ground truth). Default: drawn by assign_query_tenants.
+            exact_check_queries: with a given ground truth, compare its first N rows with the database's
+                exact_tenant_search, when the database has one, and report the agreement.
+        """
         self.db = db
         self.k = k
         self.filters = filters
@@ -154,6 +164,8 @@ class SerialSearchRunner:
         self.payload_profile = payload_profile
         self.tenant_labels = tenant_labels or []
         self.measure_recall = measure_recall
+        self.query_tenants = query_tenants
+        self.exact_check_queries = exact_check_queries
         if workload_kind == WorkloadKind.FULL_TEXT:
             self._search_func = self.db.search_documents
             self._use_fts_metrics = True
@@ -238,6 +250,28 @@ class SerialSearchRunner:
             return ground_truth.iter_rows()
         return iter(ground_truth)
 
+    def _query_tenants_for(self, test_data: list) -> list[str]:
+        if self.query_tenants is None:
+            return assign_query_tenants(self.tenant_labels, len(test_data))
+        if len(self.query_tenants) != len(test_data):
+            msg = f"{len(self.query_tenants)} query tenants for {len(test_data)} queries"
+            raise ValueError(msg)
+        return list(self.query_tenants)
+
+    def _check_ground_truth(self, test_data: list, tenants: list[str], ground_truth: object | None) -> dict | None:
+        """Agreement of the given ground truth with the database's exact search on the first queries.
+        Called inside db.init()."""
+        supports_exact = getattr(self.db, "supports_exact_tenant_search", None)
+        if ground_truth is None or self.exact_check_queries <= 0 or supports_exact is None or not supports_exact():
+            return None
+        n = min(self.exact_check_queries, len(test_data))
+        log.info(f"{mp.current_process().name:14} checking the ground truth against exact search: {n} queries")
+        db_rows = [self.db.exact_tenant_search(test_data[i], self.k, tenants[i]) for i in range(n)]
+        expected = list(itertools.islice(self._iter_ground_truth(ground_truth), n))
+        check = compare_ground_truth(db_rows, expected, self.k)
+        log.info(f"{mp.current_process().name:14} ground truth check: {check}")
+        return check
+
     @staticmethod
     def _recall_stats(recalls: list[float]) -> dict[str, float]:
         return {
@@ -259,17 +293,16 @@ class SerialSearchRunner:
 
             latencies, recalls, ndcgs, mrrs = [], [], [], []
             recall_at_samples = {}
-            tenant_rng = random.Random(0)
             use_tenants = self.workload_kind == WorkloadKind.VECTOR and bool(self.tenant_labels)
-            tenants = [
-                self.tenant_labels[tenant_rng.randrange(len(self.tenant_labels))] if use_tenants else None
-                for _ in test_data
-            ]
+            tenants = self._query_tenants_for(test_data) if use_tenants else [None] * len(test_data)
             measure_recall = self.measure_recall
             # Multi-tenant cases have no per-tenant ground truth files; compute exact
             # per-tenant ground truth when the DB supports it.
             # Duck-typed DBs that don't subclass VectorDB may lack the hook.
             supports_exact = getattr(self.db, "supports_exact_tenant_search", None)
+            ground_truth_check = (
+                self._check_ground_truth(test_data, tenants, ground_truth) if use_tenants and measure_recall else None
+            )
             if use_tenants and not measure_recall and supports_exact is not None and supports_exact():
                 log.info(f"{mp.current_process().name:14} computing exact per-tenant ground truth")
                 ground_truth = [
@@ -317,6 +350,8 @@ class SerialSearchRunner:
         avg_recall = round(np.mean(recalls), 4)
         avg_ndcg = round(np.mean(ndcgs), 4)
         recall_stats = self._recall_stats(recalls) if measure_recall and ground_truth is not None else {}
+        if ground_truth_check is not None:
+            recall_stats["tenant_ground_truth_check"] = ground_truth_check
         cost = round(np.sum(latencies), 4)
         p99 = round(np.percentile(latencies, 99), 4)
         p95 = round(np.percentile(latencies, 95), 4)

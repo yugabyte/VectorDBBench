@@ -9,7 +9,7 @@ from ..api import DBCaseConfig, DBConfig, IndexType, MetricType, SQType
 
 
 class MilvusConfig(DBConfig):
-    _extra_empty_skip: ClassVar[frozenset[str]] = frozenset({"user", "password"})
+    _extra_empty_skip: ClassVar[frozenset[str]] = frozenset({"user", "password", "server_pem_path", "server_name"})
 
     uri: SecretStr = "http://localhost:19530"
     user: str | None = None
@@ -17,6 +17,11 @@ class MilvusConfig(DBConfig):
     num_shards: int = 1
     replica_number: int = 1
     collection_name: str = "VDBBench"
+    # One-way TLS to the proxy: pymilvus trusts server_pem_path (the server certificate or its CA) and
+    # checks the certificate against server_name.
+    secure: bool = False
+    server_pem_path: str | None = None
+    server_name: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -26,6 +31,9 @@ class MilvusConfig(DBConfig):
             "num_shards": self.num_shards,
             "replica_number": self.replica_number,
             "collection_name": self.collection_name,
+            "secure": self.secure,
+            "server_pem_path": self.server_pem_path or None,
+            "server_name": self.server_name or None,
         }
 
 
@@ -35,6 +43,11 @@ class MilvusIndexConfig(BaseModel):
     index: IndexType
     metric_type: MetricType | None = None
     use_partition_key: bool = False  # for label-filter
+    # Partition key isolation: the collection property partitionkey.isolation, set at creation. Milvus
+    # applies it only to HNSW; see https://milvus.io/docs/use-partition-key.md.
+    partition_key_isolation: bool = False
+    # Physical partitions the partition key hashes into; None keeps the Milvus default (16).
+    num_partitions: int | None = None
     force_merge_enabled: bool = True
     force_merge_target_size_mb: int | None = None
 
@@ -43,6 +56,14 @@ class MilvusIndexConfig(BaseModel):
     def _validate_force_merge_target_size(cls, value: int | None) -> int | None:
         if value is not None and value <= 0:
             message = "force_merge_target_size_mb must be a positive integer or None"
+            raise ValueError(message)
+        return value
+
+    @field_validator("num_partitions")
+    @classmethod
+    def _validate_num_partitions(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            message = "num_partitions must be a positive integer or None"
             raise ValueError(message)
         return value
 

@@ -285,6 +285,7 @@ def get_custom_case_config(parameters: dict) -> dict:
             "tenant_prefix": parameters["tenant_prefix"],
             "tenant_id_width": parameters["tenant_id_width"],
             "payload_profile": parameters["payload_profile"],
+            "tenant_ground_truth": parameters.get("tenant_ground_truth", "db"),
         }
         copy_if_not_none(custom_case_config, parameters, "dataset_with_size_type")
         if parameters["cloud_filter_rate"] is not None:
@@ -825,6 +826,20 @@ class CommonTypedDict(TypedDict):
             default=4,
             show_default=True,
             help="Zero-padding width for CloudMultiTenantSearchCase tenant IDs",
+        ),
+    ]
+    tenant_ground_truth: Annotated[
+        str,
+        click.option(
+            "--tenant-ground-truth",
+            type=click.Choice(["db", "dataset"]),
+            default="db",
+            show_default=True,
+            help=(
+                "CloudMultiTenantSearchCase recall: 'db' uses the database's exact per-tenant search (no recall if "
+                "it has none); 'dataset' computes the exact per-tenant top-k on the client from the train files "
+                "(downloads them in a search-only run), the same ground truth for every database."
+            ),
         ),
     ]
     deep1b_dataset_percentage: Annotated[

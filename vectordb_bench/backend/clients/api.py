@@ -351,6 +351,15 @@ class VectorDB(ABC):
         Called inside init(), after prepare_filter."""
         raise NotImplementedError
 
+    def supports_describe_setup(self) -> bool:
+        """Whether describe_setup is implemented."""
+        return False
+
+    def describe_setup(self) -> dict:
+        """JSON-serializable facts about the server and the collection or table as it ran (version,
+        partitions, indexes, replicas), recorded in the result's additional_parameters. Called inside init()."""
+        return {}
+
     @abstractmethod
     def insert_embeddings(
         self,

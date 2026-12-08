@@ -26,6 +26,12 @@ from .runner import (
     SerialInsertRunner,
     SerialSearchRunner,
 )
+from .tenant_ground_truth import (
+    TENANT_GROUND_TRUTH_DATASET,
+    TENANT_GROUND_TRUTH_DB,
+    assign_query_tenants,
+    dataset_tenant_ground_truth,
+)
 from .utils import kill_proc_tree
 from .workload import WorkloadKind
 
@@ -33,6 +39,8 @@ log = logging.getLogger(__name__)
 # Milvus and Zilliz Cloud cap topK at this value unless the collection opts into Large TopK mode.
 MILVUS_DEFAULT_TOPK_LIMIT = 16_384
 LARGE_TOPK_QUERY_MODE_DBS = frozenset({DB.Milvus, DB.ZillizCloud})
+# Queries whose dataset tenant ground truth is compared with the database's exact search, when it has one.
+TENANT_GROUND_TRUTH_CHECK_QUERIES = 100
 
 
 class RunningStatus(Enum):
@@ -67,6 +75,9 @@ class CaseRunner(BaseModel):
     final_search_runner: MultiProcessingSearchRunner | None = None
     read_write_runner: ReadWriteRunner | None = None
     cold_warm_search_runner: ColdWarmSearchRunner | None = None
+    # Dataset tenant ground truth: how it was computed, and its check against the database's exact search.
+    tenant_ground_truth_info: dict | None = None
+    tenant_ground_truth_check: dict | None = None
 
     def __eq__(self, obj: any):
         if isinstance(obj, CaseRunner):
@@ -296,7 +307,8 @@ class CaseRunner(BaseModel):
             self.ca.dataset.prepare(
                 self.dataset_source,
                 filters=self.ca.filters,
-                with_train_files=drop_old and TaskStage.LOAD in self.config.stages,
+                with_train_files=(drop_old and TaskStage.LOAD in self.config.stages)
+                or self._uses_dataset_tenant_ground_truth(),
                 with_scalar_labels=self.ca.with_scalar_labels,
                 k=ground_truth_k,
                 deep1b_dataset_percentage=self.config.deep1b_dataset_percentage,
@@ -305,6 +317,43 @@ class CaseRunner(BaseModel):
         except ModuleNotFoundError as e:
             log.warning(f"pre run case error: please install client for db: {self.config.db}, error={e}")
             raise e from None
+
+    def _uses_dataset_tenant_ground_truth(self) -> bool:
+        return (
+            self.ca.is_multitenant
+            and getattr(self.ca, "tenant_ground_truth", TENANT_GROUND_TRUTH_DB) == TENANT_GROUND_TRUTH_DATASET
+            and TaskStage.SEARCH_SERIAL in self.config.stages
+        )
+
+    def _record_setup_parameters(self, m: Metric) -> None:
+        """Record where the serial recall's per-tenant ground truth came from, and the database setup."""
+        if self.ca.is_multitenant and not self.is_fts and TaskStage.SEARCH_SERIAL in self.config.stages:
+            m.additional_parameters["tenant_ground_truth"] = self._tenant_ground_truth_parameters()
+        db_setup = self._describe_db_setup()
+        if db_setup is not None:
+            m.additional_parameters["db_setup"] = db_setup
+
+    def _tenant_ground_truth_parameters(self) -> dict:
+        if self._uses_dataset_tenant_ground_truth():
+            info = dict(self.tenant_ground_truth_info or {})
+            if self.tenant_ground_truth_check is not None:
+                info["check_against_db_exact_search"] = self.tenant_ground_truth_check
+            return info
+        supports_exact = getattr(self.db, "supports_exact_tenant_search", None)
+        has_exact = supports_exact is not None and supports_exact()
+        # Without an exact search the serial runner records recall 0, which is not a measurement.
+        return {"source": TENANT_GROUND_TRUTH_DB if has_exact else "none", "k": self.config.case_config.k}
+
+    def _describe_db_setup(self) -> dict | None:
+        supports = getattr(self.db, "supports_describe_setup", None)
+        if supports is None or not supports():
+            return None
+        try:
+            with self.db.init():
+                return self.db.describe_setup()
+        except Exception as e:
+            log.warning(f"Failed to describe the {self.config.db_name} setup: {e}")
+            return {"error": str(e)}
 
     def _validate_nq(self) -> None:
         if self.config.case_config.nq == 1:
@@ -453,8 +502,10 @@ class CaseRunner(BaseModel):
                         ) = search_results
                     for name, value in recall_stats.items():
                         setattr(m, name, value)
+            self._record_setup_parameters(m)
             gt_data = getattr(self.ca.dataset, "gt_data", None)
-            if gt_data is not None and hasattr(gt_data, "path"):
+            # Multi-tenant recall never reads the dataset's neighbors file; tenant_ground_truth records its source.
+            if gt_data is not None and hasattr(gt_data, "path") and not self.ca.is_multitenant:
                 m.additional_parameters["ground_truth"] = {
                     "file": gt_data.path.name,
                     "query_count": gt_data.row_count,
@@ -629,6 +680,7 @@ class CaseRunner(BaseModel):
                 msg = "serial search runner is not initialized"
                 raise RuntimeError(msg)  # noqa: TRY301
             results, _ = self.serial_search_runner.run()
+            self.tenant_ground_truth_check = results[-1].pop("tenant_ground_truth_check", None)
         except Exception as e:
             log.warning(f"search error: {e!s}, {e}")
             self.stop()
@@ -693,6 +745,18 @@ class CaseRunner(BaseModel):
         tenant_labels = self.ca.tenant_labels() if self.ca.is_multitenant else None
         measure_recall = getattr(self.ca, "measure_recall", True)
         gt_df = self.ca.dataset.gt_data if measure_recall else None
+        serial_tenant_kwargs = {}
+        if self._uses_dataset_tenant_ground_truth():
+            # The same exact per-tenant ground truth for every database, from the train files.
+            query_tenants = assign_query_tenants(tenant_labels, len(self.test_emb))
+            gt_df, self.tenant_ground_truth_info = dataset_tenant_ground_truth(
+                self.ca, self.test_emb, query_tenants, self.config.case_config.k
+            )
+            measure_recall = True
+            serial_tenant_kwargs = {
+                "query_tenants": query_tenants,
+                "exact_check_queries": TENANT_GROUND_TRUTH_CHECK_QUERIES,
+            }
 
         if TaskStage.SEARCH_SERIAL in self.config.stages:
             self.serial_search_runner = SerialSearchRunner(
@@ -705,6 +769,7 @@ class CaseRunner(BaseModel):
                 tenant_labels=tenant_labels,
                 measure_recall=measure_recall,
                 workload_kind=WorkloadKind.VECTOR,
+                **serial_tenant_kwargs,
             )
         if TaskStage.SEARCH_CONCURRENT in self.config.stages:
             self.search_runner = MultiProcessingSearchRunner(

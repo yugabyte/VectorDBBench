@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
+from enum import Enum
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,25 @@ log = logging.getLogger(__name__)
 MILVUS_FORCE_MERGE_TARGET_SIZE_MB = ((1 << 63) - 1) // (1024**2)
 MILVUS_FORCE_MERGE_MAX_ATTEMPTS = 10
 MILVUS_FORCE_MERGE_RETRY_INTERVAL_SECONDS = 30
+PARTITION_KEY_ISOLATION_PROPERTY = "partitionkey.isolation"
+# merr.ErrSegmentNotFound. GetPersistentSegmentInfo lists segment ids, then looks each one up, and fails the
+# whole call if a compaction dropped a segment in between (internal/proxy/impl.go, Milvus 3.0.7).
+MILVUS_SEGMENT_NOT_FOUND = 600
+MILVUS_LIST_SEGMENTS_MAX_ATTEMPTS = 10
+MILVUS_LIST_SEGMENTS_RETRY_INTERVAL_SECONDS = 2
+
+
+def _json_safe(value: Any) -> Any:
+    """A JSON-serializable copy of a pymilvus response (enums by name, other objects as text)."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list | tuple | set):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, Enum):
+        return value.name
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    return str(value)
 
 
 def _float32_to_bf16_bytes(vectors: Iterable[list[float]]) -> list[bytes]:
@@ -68,12 +88,14 @@ class Milvus(VectorDB):
         self.case_config = db_case_config
         self.collection_name = collection_name
         self.with_scalar_labels = with_scalar_labels
-        collection_properties = kwargs.get("collection_properties", {})
+        self._partition_key_isolation = bool(getattr(self.case_config, "partition_key_isolation", False))
+        self._num_partitions = getattr(self.case_config, "num_partitions", None)
 
         self._scalar_label_field = "label"
         self._scalar_payload_label_field = self._scalar_label_field
         self._multitenant_partition_key_field = self._scalar_label_field
         self._scalar_labels_index_name = "labels_idx"
+        self._tenant_index_name = "tenant_idx"
         self._is_fts = isinstance(self.case_config, MilvusFtsConfig)
         self._fts_filter_enabled = bool(kwargs.get("fts_filter_enabled", self._is_fts))
 
@@ -106,13 +128,9 @@ class Milvus(VectorDB):
 
         self._use_bf16 = getattr(self.case_config, "vector_data_type", None) == VectorDataType.BFLOAT16
 
-        client = MilvusClient(
-            uri=self.db_config.get("uri"),
-            user=self.db_config.get("user"),
-            password=self.db_config.get("password"),
-            token=self.db_config.get("token", ""),
-            timeout=30,
-        )
+        collection_properties = self._collection_properties(kwargs.get("collection_properties", {}))
+
+        client = MilvusClient(**self._client_kwargs(timeout=30))
 
         if drop_old and client.has_collection(self.collection_name):
             log.info(f"{self.name} client drop_old collection: {self.collection_name}")
@@ -181,16 +199,12 @@ class Milvus(VectorDB):
             log.info(f"{self.name} create collection: {self.collection_name}")
 
             index_params = self._build_index_params()
-            create_kwargs = {}
-            if collection_properties:
-                # Large TopK collection properties must be applied before the vector index is created.
-                create_kwargs["properties"] = collection_properties
             client.create_collection(
                 collection_name=self.collection_name,
                 schema=schema,
                 num_shards=self.db_config.get("num_shards", 1),
                 consistency_level="Session",
-                **create_kwargs,
+                **self._create_collection_kwargs(collection_properties),
             )
             client.create_index(self.collection_name, index_params)
             client.load_collection(
@@ -202,14 +216,52 @@ class Milvus(VectorDB):
 
         client.close()
 
+    def _collection_properties(self, requested: dict) -> dict:
+        """The collection properties to create with, or to expect on an existing collection."""
+        has_partition_key = not self._is_fts and (
+            bool(self.multitenant_tenant_labels)
+            or (self.with_scalar_labels and getattr(self.case_config, "use_partition_key", False))
+        )
+        if (self._partition_key_isolation or self._num_partitions is not None) and not has_partition_key:
+            msg = f"{self.name}: partition_key_isolation and num_partitions need a partition key field"
+            raise ValueError(msg)
+        properties = dict(requested)
+        if self._partition_key_isolation:
+            properties[PARTITION_KEY_ISOLATION_PROPERTY] = True
+        return properties
+
+    def _create_collection_kwargs(self, collection_properties: dict) -> dict:
+        create_kwargs = {}
+        if collection_properties:
+            # Large TopK and partition key isolation properties must be applied before the vector
+            # index is created.
+            create_kwargs["properties"] = collection_properties
+        if self._num_partitions is not None:
+            create_kwargs["num_partitions"] = self._num_partitions
+        return create_kwargs
+
+    @staticmethod
+    def _same_property(actual: Any, expected: Any) -> bool:
+        # Milvus returns property values as strings, e.g. "true" for True.
+        return actual is not None and str(actual).lower() == str(expected).lower()
+
     def _validate_existing_collection(self, client: MilvusClient, dim: int, collection_properties: dict) -> None:
         desc = client.describe_collection(self.collection_name)
         actual_properties = desc.get("properties") or {}
-        if any(actual_properties.get(key) != value for key, value in collection_properties.items()):
+        if any(
+            not self._same_property(actual_properties.get(key), value) for key, value in collection_properties.items()
+        ):
             client.close()
             msg = (
                 f"{self.name} collection {self.collection_name} has incompatible collection properties: "
                 f"expected {collection_properties}, got {actual_properties}. Drop and recreate the collection."
+            )
+            raise ValueError(msg)
+        if self._num_partitions is not None and desc.get("num_partitions") != self._num_partitions:
+            client.close()
+            msg = (
+                f"{self.name} collection {self.collection_name} has num_partitions={desc.get('num_partitions')}, "
+                f"expected {self._num_partitions}. Drop and recreate the collection."
             )
             raise ValueError(msg)
         if self._is_fts:
@@ -274,19 +326,36 @@ class Milvus(VectorDB):
                 index_name=self._scalar_labels_index_name,
                 index_type="BITMAP",
             )
+        if getattr(self, "multitenant_tenant_labels", None) and getattr(self, "_partition_key_isolation", False):
+            # https://milvus.io/docs/use-partition-key.md recommends a scalar index on the partition key
+            # field, INVERTED for most fields and BITMAP below 500 distinct values.
+            index_params.add_index(
+                field_name=self._multitenant_partition_key_field,
+                index_name=self._tenant_index_name,
+                index_type="INVERTED",
+            )
         return index_params
+
+    def _client_kwargs(self, timeout: float) -> dict:
+        kwargs = {
+            "uri": self.db_config.get("uri"),
+            "user": self.db_config.get("user"),
+            "password": self.db_config.get("password"),
+            "token": self.db_config.get("token", ""),
+            "timeout": timeout,
+        }
+        if self.db_config.get("secure"):
+            kwargs["secure"] = True
+            for key in ("server_pem_path", "server_name"):
+                if self.db_config.get(key):
+                    kwargs[key] = self.db_config[key]
+        return kwargs
 
     def supports_multitenant(self) -> bool:
         return True
 
     def validate_multitenant_schema(self) -> None:
-        client = MilvusClient(
-            uri=self.db_config.get("uri"),
-            user=self.db_config.get("user"),
-            password=self.db_config.get("password"),
-            token=self.db_config.get("token", ""),
-            timeout=30,
-        )
+        client = MilvusClient(**self._client_kwargs(timeout=30))
         try:
             desc = client.describe_collection(self.collection_name)
             fields = desc.get("fields", []) if isinstance(desc, dict) else []
@@ -332,20 +401,64 @@ class Milvus(VectorDB):
             >>>     self.search_embedding()
         """
         self.client: MilvusClient | None = None
-        self.client = MilvusClient(
-            uri=self.db_config.get("uri"),
-            user=self.db_config.get("user"),
-            password=self.db_config.get("password"),
-            token=self.db_config.get("token", ""),
-            timeout=60,
-        )
+        self.client = MilvusClient(**self._client_kwargs(timeout=60))
         yield
         self.client.close()
         self.client = None
 
+    def supports_describe_setup(self) -> bool:
+        return True
+
+    def describe_setup(self) -> dict:
+        """Server version, collection layout, indexes and loaded replicas, for the result's provenance."""
+        assert self.client is not None
+        desc = self.client.describe_collection(self.collection_name)
+        fields = [
+            {
+                "name": self._field_property(field, "name"),
+                "type": self._field_property(field, "type"),
+                "is_partition_key": self._field_property(field, "is_partition_key", False),
+                "params": self._field_property(field, "params", {}),
+            }
+            for field in desc.get("fields", [])
+        ]
+        indexes = {
+            name: self.client.describe_index(self.collection_name, name)
+            for name in self.client.list_indexes(self.collection_name)
+        }
+        replicas = [
+            {"id": replica.id, "nodes": replica.group_nodes, "shards": replica.shards}
+            for replica in self.client.describe_replica(self.collection_name)
+        ]
+        return _json_safe(
+            {
+                "server_version": self.client.get_server_version(),
+                "collection": {
+                    key: desc.get(key) for key in ("num_shards", "num_partitions", "consistency_level", "properties")
+                },
+                "fields": fields,
+                "indexes": indexes,
+                "replica_number_requested": self.db_config.get("replica_number", 1),
+                "replicas": replicas,
+                "tls": bool(self.db_config.get("secure")),
+            }
+        )
+
+    def _list_persistent_segments(self) -> list:
+        attempt = 1
+        while True:
+            try:
+                return self.client.list_persistent_segments(self.collection_name)
+            except MilvusException as e:
+                if e.code != MILVUS_SEGMENT_NOT_FOUND or attempt >= MILVUS_LIST_SEGMENTS_MAX_ATTEMPTS:
+                    raise
+                log.info(f"{self.name} list segments attempt {attempt}: {e.message}; listing again")
+                attempt += 1
+                time.sleep(MILVUS_LIST_SEGMENTS_RETRY_INTERVAL_SECONDS)
+
     def _wait_for_segments_sorted(self):
         while True:
-            segments = self.client.list_persistent_segments(self.collection_name)
+            segments = self._list_persistent_segments()
             unsorted = [s for s in segments if not s.is_sorted]
             if not unsorted:
                 log.info(f"{self.name} all persistent segments are sorted.")
@@ -374,7 +487,7 @@ class Milvus(VectorDB):
     def _force_merge_source_segment_ids(self) -> set[int]:
         # isCompacting is not exposed by MilvusClient, so verify plan coverage
         # against every persistent data segment that force merge should consume.
-        segments = self.client.list_persistent_segments(self.collection_name)
+        segments = self._list_persistent_segments()
         return {
             segment.segment_id
             for segment in segments

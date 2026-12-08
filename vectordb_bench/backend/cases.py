@@ -6,6 +6,11 @@ from vectordb_bench import config
 from vectordb_bench.backend.clients.api import MetricType
 from vectordb_bench.backend.filter import Filter, FilterOp, IntFilter, LabelFilter, NewIntFilter, NonFilter, non_filter
 from vectordb_bench.backend.payload import FLOAT32_BYTES_PER_DIM, PayloadProfile
+from vectordb_bench.backend.tenant_ground_truth import (
+    TENANT_GROUND_TRUTH_DATASET,
+    TENANT_GROUND_TRUTH_DB,
+    TENANT_GROUND_TRUTH_SOURCES,
+)
 from vectordb_bench.base import BaseModel
 from vectordb_bench.frontend.components.custom.getCustomConfig import CustomDatasetConfig
 
@@ -818,6 +823,10 @@ class CloudMultiTenantSearchCase(PerformanceCase):
     tenant_id_width: int = 4
     tenant_distribution: str = "uniform_by_id_mod"
     measure_recall: bool = False
+    # Where the serial step's exact per-tenant ground truth comes from: "db" asks the database
+    # (VectorDB.exact_tenant_search; no recall if it has none), "dataset" computes it on the client
+    # from the train files, the same for every database (backend/tenant_ground_truth.py).
+    tenant_ground_truth: str = TENANT_GROUND_TRUTH_DB
     payload_profile: PayloadProfile = PayloadProfile.IDS_ONLY
     filter_rate: float | None = None
     label_percentage: float | None = None
@@ -831,10 +840,19 @@ class CloudMultiTenantSearchCase(PerformanceCase):
         payload_profile: PayloadProfile | str = PayloadProfile.IDS_ONLY,
         filter_rate: float | None = None,
         label_percentage: float | None = None,
+        tenant_ground_truth: str = TENANT_GROUND_TRUTH_DB,
         **kwargs,
     ):
         if filter_rate is not None and label_percentage is not None:
             msg = "CloudMultiTenantSearchCase supports only one filter type per run"
+            raise ValueError(msg)
+        if tenant_ground_truth not in TENANT_GROUND_TRUTH_SOURCES:
+            msg = f"tenant_ground_truth must be one of {TENANT_GROUND_TRUTH_SOURCES}, got {tenant_ground_truth!r}"
+            raise ValueError(msg)
+        if tenant_ground_truth == TENANT_GROUND_TRUTH_DATASET and (
+            filter_rate is not None or label_percentage is not None
+        ):
+            msg = "tenant_ground_truth=dataset supports only unfiltered multi-tenant search"
             raise ValueError(msg)
         if not isinstance(dataset_with_size_type, DatasetWithSizeType):
             dataset_with_size_type = DatasetWithSizeType(dataset_with_size_type)
@@ -866,6 +884,7 @@ class CloudMultiTenantSearchCase(PerformanceCase):
             payload_profile=payload_profile,
             filter_rate=filter_rate,
             label_percentage=label_percentage,
+            tenant_ground_truth=tenant_ground_truth,
             **kwargs,
         )
 
