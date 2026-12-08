@@ -1,6 +1,7 @@
 import pytest
 from click.testing import CliRunner
 
+from vectordb_bench import config
 from vectordb_bench.backend.clients.memorydb import cli as memorydb_cli
 from vectordb_bench.backend.clients.memorydb.config import MemoryDBHNSWConfig
 from vectordb_bench.backend.clients.test import cli as test_cli
@@ -10,7 +11,9 @@ from vectordb_bench.cli import cli as core_cli
 @pytest.mark.parametrize(
     ("args", "expected_batch_size"),
     [
-        (["--dry-run"], 100),
+        # YB fork: loads default to DEFAULT_LOAD_INSERT_BATCH_SIZE; streaming keeps DEFAULT_INSERT_BATCH_SIZE.
+        (["--dry-run"], config.DEFAULT_LOAD_INSERT_BATCH_SIZE),
+        (["--dry-run", "--case-type", "StreamingPerformanceCase"], config.DEFAULT_INSERT_BATCH_SIZE),
         (["--dry-run", "--insert-batch-size", "250"], 250),
     ],
 )

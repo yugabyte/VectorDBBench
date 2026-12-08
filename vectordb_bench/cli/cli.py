@@ -409,13 +409,14 @@ class CommonTypedDict(TypedDict):
         ),
     ]
     insert_batch_size: Annotated[
-        int,
+        int | None,
         click.option(
             "--insert-batch-size",
             type=click.IntRange(min=1),
-            default=config.DEFAULT_INSERT_BATCH_SIZE,
-            show_default=True,
-            help="Rows or documents in each logical VDBBench insert batch; backends may split it further",
+            default=None,
+            help="Rows or documents in each logical VDBBench insert batch; backends may split it further. "
+            f"Default: {config.DEFAULT_LOAD_INSERT_BATCH_SIZE} for load cases (env NUM_PER_BATCH), "
+            f"{config.DEFAULT_INSERT_BATCH_SIZE} for streaming cases",
         ),
     ]
     streaming_insert_rate: Annotated[
@@ -1115,6 +1116,20 @@ class OceanBaseIVFTypedDict(TypedDict):
 def cli(): ...
 
 
+STREAMING_CASE_TYPES = {"StreamingPerformanceCase", "StreamingCustomDataset"}
+
+
+def resolve_insert_batch_size(parameters: dict) -> int:
+    """YB fork: an explicit --insert-batch-size wins; otherwise data loads use
+    DEFAULT_LOAD_INSERT_BATCH_SIZE (10000) and streaming cases keep upstream's
+    DEFAULT_INSERT_BATCH_SIZE (100), which the default streaming insert_rate (500) divides."""
+    if parameters.get("insert_batch_size") is not None:
+        return parameters["insert_batch_size"]
+    if parameters.get("case_type") in STREAMING_CASE_TYPES:
+        return config.DEFAULT_INSERT_BATCH_SIZE
+    return config.DEFAULT_LOAD_INSERT_BATCH_SIZE
+
+
 def run(
     db: DB,
     db_config: DBConfig,
@@ -1169,7 +1184,7 @@ def run(
             parameters["search_concurrent"],
         ),
         load_concurrency=parameters["load_concurrency"],
-        insert_batch_size=parameters["insert_batch_size"],
+        insert_batch_size=resolve_insert_batch_size(parameters),
         deep1b_dataset_percentage=deep1b_dataset_percentage,
     )
     task_label = parameters["task_label"]
