@@ -55,9 +55,6 @@ test = [
     "black",
     "ruff",
     "pytest",
-    "psycopg",
-    "psycopg-binary",
-    "pgvector>=0.4.0",
 ]
 restful         = [ "flask" ]
 qdrant          = [ "qdrant-client" ]
